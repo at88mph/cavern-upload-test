@@ -1,74 +1,84 @@
 # cavern-upload-test
 
-Benchmark harness for **large and concurrent uploads** to an OpenCADC [cavern](https://github.com/opencadc/vos/tree/main/cavern) VOSpace service using the Python [`vos`](https://pypi.org/project/vos/) client and **OIDC Bearer tokens**.
+Benchmark harness for **large and concurrent uploads** to OpenCADC cavern (VOSpace) using the Python [`vos`](https://pypi.org/project/vos/) client and **OIDC Bearer tokens**.
 
-Results and methodology are reported on Confluence:
+| | |
+|---|---|
+| **Target cavern** | https://src.kawfee.ca/cavern |
+| **Registry** | https://reg.swesrc.chalmers.se |
+| **Results / methodology** | [Cavern large uploads](https://herzberg.atlassian.net/wiki/spaces/~412239941/pages/2663088129) |
 
-**[Cavern large uploads](https://herzberg.atlassian.net/wiki/spaces/~412239941/pages/2663088129)**
+This repo is the runnable harness only. It does not modify cavern or the `vos` Java codebase.
 
-This repository holds only the runnable harness. It does not modify the cavern/`vos` Java codebase.
+## Upload model
 
-## Upload model (important)
+Cavern uses **negotiate → single HTTPS PUT** of the entire file. There is no tus, resumable chunking, or parallel byte-range upload. A failed PUT may leave a **truncated** node. Concurrent load means multiple independent single-stream PUTs (distinct destinations).
 
-Cavern accepts **negotiate → single HTTPS PUT** of the entire file. There is **no** tus, resumable chunking, or parallel byte-range upload API. A failed PUT may leave a **truncated** node. Concurrent User Storage load means **multiple concurrent single-stream PUTs** (separate files), which this harness exercises in phase P2/P3.
+## Run checklist
 
-## Assumed staging environment
-
-| Item | Assumption |
-|------|------------|
-| Deploy | cavern on [`cadc-tomcat`](https://github.com/opencadc/docker-base/tree/main/cadc-tomcat) in Docker |
-| Auth | `StandardIdentityManager` + OIDC; **Bearer** on negotiate and PUT |
-| Registry | [https://reg.swesrc.chalmers.se](https://reg.swesrc.chalmers.se) |
-| Volume | ~5 TB POSIX mount (technology-agnostic for the test) |
-| Client | `vos>=3.6` (`vospace_token` / `--token`); prefer 3.7+ on Python 3.10+ |
-
-Capture Tomcat `connectionTimeout` / `keepAliveTimeout` and any proxy idle timeouts when recording runs — long PUTs are sensitive to these.
-
-## Setup
-
-```bash
-cd cavern-upload-test
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[test]"
-cp .env.example .env
-# edit .env: ACCESS_TOKEN=...  DEST_PREFIX=vos:.../large-upload-bench
-```
-
-Point `vos` / cadcutils at the Chalmers registry per your local OpenCADC client config (so destination schemes resolve to the staging cavern).
-
-Generate fixtures (never committed; written under `./data` by default):
-
-```bash
-./scripts/gen_fixture.sh 1      # smoke
-./scripts/gen_fixture.sh 100    # primary 100 GiB file (slow / large disk)
-```
-
-## Phases
-
-| Phase | Command | Purpose |
-|-------|---------|---------|
-| P0 Smoke | `python -m cavern_upload_bench.cli p0` | 1 GiB auth + registry check |
-| P1 Single | `python -m cavern_upload_bench.cli p1` | 100 GiB single-stream baseline |
-| P2 Concurrent | `python -m cavern_upload_bench.cli p2 --concurrency 4` | N∈{1,2,4,8} parallel PUTs |
-| P3 Aggregate | `python -m cavern_upload_bench.cli p3 --total-files 10 --concurrency 2` | ~1 TiB (10×100 GiB) |
-| P4 Abort | `python -m cavern_upload_bench.cli p4 --mode abort --kill-after 30` | Mid-PUT kill / truncate |
-| P4 Token | `python -m cavern_upload_bench.cli p4 --mode expired-token` | Invalid/expired Bearer |
-| P4 Overwrite | `python -m cavern_upload_bench.cli p4 --mode overwrite` | Second PUT same path |
+1. **Client host** — ≥110 GiB free disk for the 100 GiB fixture.
+2. **Install harness**
+   ```bash
+   git clone https://github.com/at88mph/cavern-upload-test.git
+   cd cavern-upload-test
+   python3 -m venv .venv && source .venv/bin/activate
+   pip install -e ".[test]"
+   cp .env.example .env
+   ```
+3. **Registry** — Configure `vos` / cadcutils so the destination URI scheme resolves to https://src.kawfee.ca/cavern (typically via https://reg.swesrc.chalmers.se).
+4. **Auth** — Obtain an OIDC access token with write access; put it in `.env` or the environment:
+   ```bash
+   export ACCESS_TOKEN="<oidc-access-token>"
+   ```
+5. **Destination** — Set a writable prefix under this cavern:
+   ```bash
+   export DEST_PREFIX="<vos-uri>/large-upload-bench"
+   # sanity check:
+   vls --token "$ACCESS_TOKEN" "$DEST_PREFIX"
+   ```
+6. **Fixtures** (local only; never commit):
+   ```bash
+   ./scripts/gen_fixture.sh 1
+   ./scripts/gen_fixture.sh 100
+   ```
+7. **P0 smoke** (1 GiB):
+   ```bash
+   python -m cavern_upload_bench.cli p0
+   ```
+8. **P1 baseline** (100 GiB single-stream PUT):
+   ```bash
+   python -m cavern_upload_bench.cli p1
+   ```
+9. **P2 concurrent** (repeat for N = 1, 2, 4, 8):
+   ```bash
+   python -m cavern_upload_bench.cli p2 --concurrency 1
+   python -m cavern_upload_bench.cli p2 --concurrency 2
+   python -m cavern_upload_bench.cli p2 --concurrency 4
+   python -m cavern_upload_bench.cli p2 --concurrency 8
+   ```
+10. **P3 aggregate** (~1 TiB = 10 × 100 GiB):
+    ```bash
+    python -m cavern_upload_bench.cli p3 --total-files 10 --concurrency 2
+    ```
+11. **P4 resilience**
+    ```bash
+    python -m cavern_upload_bench.cli p4 --mode abort --kill-after 30
+    python -m cavern_upload_bench.cli p4 --mode expired-token
+    python -m cavern_upload_bench.cli p4 --mode overwrite
+    ```
+12. **Record** — Summarize `results/*.json` and `results/uploads.csv` onto the [Confluence page](https://herzberg.atlassian.net/wiki/spaces/~412239941/pages/2663088129). Note token lifetime and any ingress/Tomcat idle-timeout failures.
 
 Makefile shortcuts: `make smoke`, `make single-100g`, `make concurrent CONCURRENCY=4`.
 
-Metrics are written under `results/` (gitignored): per-run JSON plus `uploads.csv`.
-
-### Auth
+## Auth notes
 
 ```bash
 export ACCESS_TOKEN="<oidc-access-token>"
 # or: --token "..."
-# CLI tools: vcp --token "$ACCESS_TOKEN" local.bin "$DEST_PREFIX/file.bin"
+# CLI: vcp --token "$ACCESS_TOKEN" ./data/1GiB.bin "$DEST_PREFIX/smoke.bin"
 ```
 
-`vos.Client(vospace_token=...)` causes cadcutils to send `Authorization: Bearer <token>`.
+`vos.Client(vospace_token=...)` sends `Authorization: Bearer <token>` (no X.509).
 
 ## Unit tests
 
