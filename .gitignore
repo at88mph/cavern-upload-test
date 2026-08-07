@@ -1,0 +1,30 @@
+# Secrets and local env
+.env
+*.pem
+*.token
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large fixtures and local results (never commit)
+data/
+*.bin
+results/*
+!results/.gitkeep
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
