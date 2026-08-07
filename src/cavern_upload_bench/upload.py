@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import errno
+import logging
+import os
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from cavern_upload_bench.metrics import UploadResult, utc_now
+
+log = logging.getLogger(__name__)
 
 
 def local_size(path: Path) -> int:
@@ -18,9 +23,8 @@ def remote_size(client: Any, uri: str) -> Optional[int]:
     try:
         if hasattr(client, "get_node"):
             node = client.get_node(uri)
-            for attr in ("size", "get_info", "props"):
-                if hasattr(node, "size") and node.size is not None:
-                    return int(node.size)
+            if hasattr(node, "size") and node.size is not None:
+                return int(node.size)
             info = getattr(node, "attr", None) or getattr(node, "props", None)
             if isinstance(info, dict):
                 for key in ("size", "contentLength", "Length"):
@@ -39,61 +43,95 @@ def remote_size(client: Any, uri: str) -> Optional[int]:
     return None
 
 
-def ensure_parent(client: Any, dest_uri: str) -> None:
-    """Create parent container nodes if vos.mkdir is available."""
-    if "://" in dest_uri or dest_uri.startswith("vos:"):
-        # vos:path/to/file -> parents
-        body = dest_uri.split(":", 1)[-1].lstrip("/")
-    else:
-        body = dest_uri.lstrip("/")
-    parts = body.split("/")
-    if len(parts) < 2:
-        return
-    # Rebuild with original scheme prefix
-    prefix = dest_uri[: dest_uri.rfind("/") + 1]
-    # Walk parents from dest parent upward is hard without scheme rules;
-    # create only the immediate parent directory string.
-    parent = dest_uri.rsplit("/", 1)[0]
-    if not parent or parent.endswith(":"):
-        return
-    try:
-        if hasattr(client, "isdir") and client.isdir(parent):
-            return
-    except Exception:
-        pass
-    try:
-        if hasattr(client, "mkdir"):
-            # mkdir may need recursive creation; try leaf then ignore exists
-            _mkdir_p(client, parent)
-    except Exception:
-        # Negotiation/PUT often creates the data node; parent must exist.
-        pass
+def parent_uri(dest_uri: str) -> Optional[str]:
+    """Return the container URI for a file destination, or None if none."""
+    dest_uri = dest_uri.rstrip("/")
+    parent = os.path.dirname(dest_uri)
+    if not parent or parent.endswith(":") or parent == dest_uri:
+        return None
+    return parent
 
 
-def _mkdir_p(client: Any, uri: str) -> None:
-    scheme, _, path = uri.partition(":")
-    if not path and "://" in uri:
-        # not expected for vos:
-        return
-    path = path.lstrip("/")
-    segments = [s for s in path.split("/") if s]
-    built = f"{scheme}:"
-    for seg in segments:
-        built = f"{built}/{seg}" if not built.endswith(":") else f"{built}{seg}"
-        # vos often wants vos:foo/bar without double slash after colon
-        if built.startswith("vos:") and not built.startswith("vos:/"):
-            # vos:home/... form
-            pass
+def _node_exists(client: Any, uri: str) -> bool:
+    """True if uri exists (dir or file). Mirrors vos Client.access when present."""
+    if hasattr(client, "access"):
         try:
-            if hasattr(client, "isdir") and client.isdir(built):
+            return bool(client.access(uri))
+        except Exception:
+            pass
+    if hasattr(client, "isdir"):
+        try:
+            if client.isdir(uri):
+                return True
+        except Exception:
+            pass
+    if hasattr(client, "isfile"):
+        try:
+            if client.isfile(uri):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_exists_error(exc: BaseException) -> bool:
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.EEXIST:
+        return True
+    name = type(exc).__name__
+    return name in ("AlreadyExistsException", "NodeAlreadyExistsException")
+
+
+def mkdir_p(client: Any, container_uri: str) -> List[str]:
+    """
+    Create *container_uri* and any missing parents (vmkdir -p semantics).
+
+    Returns the list of containers that were created (may be empty if all existed).
+    Raises on mkdir failures other than already-exists.
+    """
+    if not container_uri:
+        return []
+    if not hasattr(client, "mkdir"):
+        raise RuntimeError("vos client has no mkdir(); cannot create parents")
+
+    if _node_exists(client, container_uri):
+        return []
+
+    # Walk up until an existing ancestor is found (same as vmkdir -p).
+    missing: List[str] = []
+    cursor = container_uri.rstrip("/")
+    while cursor and not cursor.endswith(":") and not _node_exists(client, cursor):
+        missing.append(os.path.basename(cursor))
+        nxt = os.path.dirname(cursor)
+        if nxt == cursor:
+            break
+        cursor = nxt
+
+    if not missing:
+        return []
+
+    created: List[str] = []
+    while missing:
+        cursor = os.path.join(cursor, missing.pop())
+        try:
+            client.mkdir(cursor)
+            created.append(cursor)
+            log.info("created container %s", cursor)
+        except Exception as exc:
+            if _is_exists_error(exc):
+                log.debug("container already exists: %s", cursor)
                 continue
-        except Exception:
-            pass
-        try:
-            client.mkdir(built)
-        except Exception:
-            # Exists or no permission to probe — continue
-            continue
+            raise RuntimeError(
+                f"failed to create container {cursor}: {type(exc).__name__}: {exc}"
+            ) from exc
+    return created
+
+
+def ensure_parent(client: Any, dest_uri: str) -> List[str]:
+    """Create the parent container hierarchy for a file destination URI."""
+    parent = parent_uri(dest_uri)
+    if parent is None:
+        return []
+    return mkdir_p(client, parent)
 
 
 def upload_file(
@@ -110,8 +148,8 @@ def upload_file(
     """
     Upload *source* to *destination* with vos.Client.copy.
 
-    Cavern performs a single-stream HTTPS PUT after transfer negotiation.
-    There is no resume; failures may leave a truncated node.
+    Creates missing parent containers first (mkdir -p). Cavern performs a
+    single-stream HTTPS PUT after transfer negotiation; there is no resume.
     """
     source = Path(source)
     size = local_size(source)
@@ -120,10 +158,13 @@ def upload_file(
     error: Optional[str] = None
     success = False
     remote: Optional[int] = None
+    notes = ""
 
     try:
         if create_parents:
-            ensure_parent(client, destination)
+            created = ensure_parent(client, destination)
+            if created:
+                notes = "created_parents=" + ",".join(created)
         client.copy(str(source), destination)
         success = True
         if verify_size:
@@ -154,4 +195,5 @@ def upload_file(
         success=success,
         error=error,
         remote_size_bytes=remote,
+        notes=notes,
     )

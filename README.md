@@ -41,7 +41,7 @@ Cavern uses **negotiate → single HTTPS PUT** of the entire file. There is no t
    ./scripts/gen_fixture.sh 1
    ./scripts/gen_fixture.sh 100
    ```
-7. **P0 smoke** (1 GiB):
+7. **P0 smoke** (1 GiB). The harness creates missing parent containers (`mkdir -p`) under `DEST_PREFIX` before PUT:
    ```bash
    python -m cavern_upload_bench.cli p0
    ```
